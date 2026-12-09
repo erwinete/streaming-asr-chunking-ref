@@ -1,82 +1,105 @@
-# Референс: Потоковый ASR + Conformer VAD + Smart EOT + Спекулятивный роутинг
+# Потоковый ASR и чанкование аудио (GigaAM-v4 RNN-T)
 
-Референсная реализация низколатентного голосового ASR-пайплайна для телефонии и веб-стендов на базе **GigaAM-v4 RNN-T**.
+Референс потокового распознавания речи по аудио-чанкам на базе **GigaAM-v4 RNN-T** и **Conformer VAD**.
 
-Главная идея, за счёт которой удаётся быстро отвечать после конца фразы клиента (`EOS → первый звук`), при этом **не отправляя незавершённые обрывки речи в LLM**:
-
-1. **Потоковый ASR во время речи клиента** — браузер режет микрофон на пакеты по `160 ms` (настраивается `160 / 320 / 640 ms`) и шлёт по WebSocket; на сервере `ASRStreamSession.feed_chunk()` сразу прогоняет каждый чанк через `Conformer VAD` (скользящее окно `0.8 s`) и `transcribe_partial(...)`, отдавая дельты `delta_e2e` на UI. К моменту конца фразы почти вся работа ASR уже сделана.
-2. **Спекулятивный роутинг на паузе (`>= 240 ms` тишины)** — пока клиент замолчал, но полный порог конца фразы ещё не истёк, уже накопленный `text_e2e` заранее прогоняется через роутер / классификатор / поиск по базе знаний и кэшируется в `speculative_route`.
-3. **Адаптивный Smart EOT (`700 / 900 / 1300 ms`)** — LLM ждёт окончания целой реплики:
-   - `700 ms` — короткие явно завершённые фразы (*«спасибо», «до свидания», «переведите на оператора»*);
-   - `900 ms` — базовый порог по умолчанию;
-   - `1300 ms` — если фраза оборвалась на союзе, предлоге, незавершённой конструкции (*«и», «но», «подскажите», «сумма», запятая, «...»*).
-4. **2-pass доочистка на `flush()`** — при `EOS` накопленный буфер реплики (до `20 s`, если речь `>= 0.25 s`) однократно перепрогоняется энкодером целиком с глобальным контекстом (`future_context_ms=None`), что убирает артефакты на границах чанков и повышает точность цифр, дат и падежей.
-5. **Переиспользование кэша при запуске ответа** — если финальный текст после `flush()` совпал со спекулятивным `speculative_route.user_text`, роутер/RAG не запускается повторно (`kb_fetch_ms = 0.0`), и ответ сразу уходит в стриминговую генерацию LLM → клаузы → TTS.
-6. **Непрерывная телефония + Barge-In с прероллом** — клиент удерживает кольцевой буфер `420 ms` (`micPreroll`) на время речи бота; при перебивании голосом (`Barge-In`) первые слоги из преролла сразу отправляются в новую ASR-сессию, не теряя начало фразы.
+Главная идея: аудио нарезается на короткие пакеты (по умолчанию `160 ms`) и распознаётся **по мере поступления**, не дожидаясь конца фразы. К моменту завершения речи клиента почти вся работа ASR уже выполнена, а на `flush()` при необходимости делается быстрый второй проход по всей реплике целиком для максимальной точности.
 
 ---
 
-## Архитектура и таймлайн
+## Как работает чанкование и поток распознавания
 
 ```text
-Микрофон (браузер, client_mic_streamer.js)
-  │  WebSocket binary: Int16 PCM чанки по 160 ms (320 / 640 ms)
-  │  + Echo-Gate (во время речи бота + 220 ms хвост) + Barge-In преролл 420 ms
+Аудиопоток (микрофон / телефония)
+  │  Нарезка в PCM16 чанки фиксированного размера (160 ms по умолчанию)
   ▼
-Сервер WebSocket (ws_orchestrator_ref.py: _handle_mic_chunk)
-  │
-  ├─► asr_gigaam.py: ASRStreamSession.feed_chunk()
-  │      ├─ resample_to_16k()
-  │      ├─ Conformer VAD (0.8 s ring buffer, гистерезис 0.45 вход / 0.35 удержание)
-  │      ├─ GigaAM-v4 RNN-T transcribe_partial() -> delta_e2e -> event "asr_partial"
-  │      └─ estimate_smart_eot_ms(text_e2e) -> 700 / 900 / 1300 ms
-  │
-  ├─► Если речь была и тишина >= 240 ms (до EOS):
-  │      заранее вызываем router.route(text_e2e) -> state["speculative_route"]
-  │
-  └─► Если тишина >= smart_eot_ms:
-         _finish_asr_and_respond_sync("auto_vad")
-           ├─ sess.flush(enable_two_pass=True)  # 2-pass full-context decode
-           ├─ event "asr_final"
-           └─ run_bot_turn(user_text)
-                ├─ если user_text == speculative_route.user_text -> берём кэш (0 ms)
-                ├─ иначе пересчитываем router.route(user_text)
-                └─ LLM stream -> клаузы -> TTS stream -> аудио клиенту
-                     └─ в finally: переоткрываем ASR-сессию -> event "mic_ready"
+WebSocket (binary frames) ──► ws_orchestrator_ref.py
+                                │
+                                ▼
+                        asr_gigaam.py: ASRStreamSession.feed_chunk()
+                          ├─ resample_to_16k()            # приведение входного SR (48k / 8k -> 16 kHz)
+                          ├─ 0.8 s ring buffer ──► Conformer VAD (гистерезис 0.45 / 0.35)
+                          │                        # трекинг речи и trailing_silence_ms
+                          ├─ GigaAM-v4 stream.transcribe_partial()
+                          │                        # инкрементально выдаёт delta_e2e -> event "asr_partial"
+                          └─ буфер реплики (до 20 s) для опционального 2-pass на финале
+                                │
+                                ▼ (порог тишины EOT или ручной mic_flush / mic_stop)
+                        ASRStreamSession.flush(enable_two_pass=True)
+                          ├─ stream.flush()               # добирает хвост из потокового декодера
+                          ├─ 2-pass decode (при >= 0.25 s) # полный глобальный контекст (future_context_ms=None)
+                          └─ event "asr_final" + метрики (chunk_avg_ms, p95, flush_ms, rtf)
+```
+
+### По шагам
+
+1. **Нарезка аудио на чанки (клиент — `client_mic_streamer.js`):**
+   - Аудио захватывается с микрофона (через WebAudio) и буферизуется до целевого размера окна: `micSamplesTarget = Math.round(sampleRate * chunkMs / 1000)` (по умолчанию `chunkMs = 160 ms`).
+   - Как только накопился чанк, сэмплы квантуются в `Int16Array` (PCM16) и сразу отправляются бинарным WebSocket-фреймом на сервер.
+
+2. **Ресемплинг и VAD на каждом чанке (`ASRStreamSession.feed_chunk`):**
+   - Сервер переводит `PCM16 -> float32` (`pcm16_bytes_to_float32`) и приводит частоту дискретизации к `16 kHz` (`resample_to_16k`) — работает как с браузерными `44.1 / 48 kHz`, так и с телефонными `8 kHz`.
+   - Чанк дописывается в скользящее окно `0.8 s` (`_vad_ring`) для `Conformer VAD` (порог входа в речь `0.45`, удержания `0.35`, при низком уровне или отсутствии VAD-весов используется RMS-фоллбек `0.012`).
+   - Пока клиент говорит, сбрасывается счётчик тишины `trailing_silence_ms`; после остановки речи он инкрементируется на длительность каждого тихого чанка.
+
+3. **Потоковый декодинг (`transcribe_partial`):**
+   - Каждый `160 ms` чанк сразу подаётся в `self.stream.transcribe_partial(wav16)` (с настроенным lookahead энкодера `future_context_ms`: `160`, `320` или `640 ms`).
+   - Полученная дельта текста (`delta_e2e`) дописывается в `self.e2e_parts`, и клиент мгновенно получает промежуточный результат `asr_partial` (`text_e2e`, время инференса чанка `compute_ms`, `trailing_silence_ms`).
+
+4. **Детекция конца фразы (Smart EOT) и 2-pass `flush()`:**
+   - Адаптивный порог тишины `estimate_smart_eot_ms()` оценивает уже распознанный `text_e2e`:
+     - `700 ms` — на коротких явно законченных репликах;
+     - `900 ms` — стандартная пауза;
+     - `1300 ms` — если реплика оборвалась на союзе, предлоге или незавершённом слове.
+   - По достижении порога (или по команде `mic_flush` / `mic_stop`) вызывается `sess.flush(enable_two_pass=True)`:
+     - сначала вызывается `self.stream.flush()`, чтобы дочитать оставшиеся токены из потокового декодера;
+     - затем, если длительность реплики `>= 0.25 s`, накопленные чанки (`_utterance_chunks`, до `20 s`) склеиваются и один раз перепрогоняются полным проходом с глобальным контекстом (`future_context_ms=None`). Это исправляет редкие склейки на границах чанков и повышает точность чисел и окончаний;
+     - возвращается финальный текст `text_e2e` / `text_raw` и статистика по скорости обработки (`chunk_avg_ms`, `chunk_p95_ms`, `flush_ms`, `rtf`).
+
+---
+
+## Файлы в репозитории
+
+| Файл | Назначение |
+| --- | --- |
+| [`asr_gigaam.py`](./asr_gigaam.py) | `GigaAMv4StreamingASR` и `ASRStreamSession`: загрузка модели/VAD, прогрев `warmup()`, `feed_chunk()`, `estimate_smart_eot_ms()`, 2-pass `flush()`, `resample_to_16k()`. |
+| [`ws_orchestrator_ref.py`](./ws_orchestrator_ref.py) | Минимальный FastAPI + WebSocket сервис `/ws/asr`: принимает PCM16-чанки, прогоняет через `ASRStreamSession` под `asr_lock`, стримит `asr_partial` и `asr_final`. |
+| [`client_mic_streamer.js`](./client_mic_streamer.js) | Клиентский WebAudio-стример: захват микрофона, нарезка на `160 ms` Int16 PCM чанки и отправка по WebSocket. |
+| [`requirements.txt`](./requirements.txt) | Зависимости Python. |
+
+---
+
+## Быстрый пример использования в Python (без WebSocket)
+
+```python
+import numpy as np
+from asr_gigaam import GigaAMv4StreamingASR
+
+asr = GigaAMv4StreamingASR(model_dir="./models/GigaAM-v4", device="cuda", fp16_encoder=True)
+asr.warmup(future_context_ms=160)
+
+sess = asr.new_session(future_context_ms=640)
+
+# Подаём аудио чанками по 160 ms (например, из потока 16 kHz float32)
+chunk_samples = int(16000 * 0.160)
+for off in range(0, len(audio_16k), chunk_samples):
+    part = sess.feed_chunk(audio_16k[off : off + chunk_samples], input_sr=16000)
+    if part["delta_e2e"]:
+        print("partial:", part["text_e2e"], f"({part['compute_ms']} ms)")
+
+final = sess.flush(enable_two_pass=True)
+print("FINAL:", final["text_e2e"], "RTF:", final["rtf"])
 ```
 
 ---
 
-## Состав репозитория
-
-| Файл | Назначение |
-| --- | --- |
-| [`asr_gigaam.py`](./asr_gigaam.py) | Обёртка над **GigaAM-v4 RNN-T** и **Conformer VAD**: потоковая сессия `ASRStreamSession`, `estimate_smart_eot_ms`, `resample_to_16k`, 2-pass `flush()`, прогрев `warmup()`. |
-| [`ws_orchestrator_ref.py`](./ws_orchestrator_ref.py) | Референсный серверный WebSocket-обработчик (FastAPI): приём PCM16 чанков, `asr_lock` + `asyncio.to_thread`, спекулятивный роутинг на паузе `>= 240 ms`, Smart EOT триггер, `barge_in`, непрерывное переоткрытие микрофона. |
-| [`client_mic_streamer.js`](./client_mic_streamer.js) | Клиентский WebAudio-модуль: нарезка потока на чанки по `160 ms`, `Int16Array` по WebSocket, подавление эха + `220 ms` эхо-хвост, детектор `Barge-In` с `420 ms` прероллом. |
-| [`requirements.txt`](./requirements.txt) | Базовые зависимости Python-окружения. |
-
----
-
-## Ключевые параметры и настройки
+## Ключевые параметры ASR и чанкования
 
 | Параметр | Значение по умолчанию | Описание |
 | --- | --- | --- |
-| Размер входного чанка (клиент) | `160 ms` (`320` / `640 ms`) | Баланс между частотой обновлений `asr_partial` и накладными расходами. |
-| `future_context_ms` (GigaAM-v4) | `160 / 320 / 640 ms` | Lookahead потокового энкодера (в проде по умолчанию `640 ms` для качества, на прогреве проверяется `160 ms`). |
-| `vad_prob_threshold` / гистерезис | `0.45` вход / `0.35` удержание | Пороги Conformer VAD на скользящем окне `0.8 s`. |
-| `vad_rms_threshold` | `0.012` | Фоллбек-порог RMS (и отсечка тишины `< 0.0012` перед вызовом VAD). |
-| Порог спекулятивного роутинга | `240 ms` тишины | Начинаем классификацию и поиск по БЗ заранее до финального `EOS`. |
-| `Smart EOT` (`silence_ms`) | `900 ms` база (`700` / `1300 ms`) | Адаптивное время ожидания конца фразы. |
-| `enable_two_pass` | `True` (при аудио `>= 0.25 s`) | Полный глобальный перепрогон накопленной реплики (до `20 s`) при `flush()`. |
-| `micPreroll` / echo tail (клиент) | `420 ms` / `220 ms` | Сохранение первых слогов при `Barge-In` и защита от срабатывания на собственный TTS. |
-| Порог `Barge-In` (клиент) | `frameRms > 0.032` × 2 кадра, cooldown `700 ms` | Защита от случайных щелчков при перебивании бота. |
-
----
-
-## Практические заметки для интеграции в прод
-
-- **Захват аудио в браузере:** в стенде используется `AudioContext.createScriptProcessor(2048, 1, 1)` для простоты референса; в продакшене рекомендуется заменить его на `AudioWorkletNode`, сохранив ту же логику нарезки `micSamplesTarget` и `micPreroll`.
-- **Телефония (SIP / Asterisk / FreeSWITCH / WebRTC):** на сервер можно слать `8 kHz` PCM16 (или декодированный из G.711 A-law/µ-law поток) — функция `resample_to_16k(audio, orig_sr)` автоматически приведёт поток к `16 kHz` для GigaAM-v4.
-- **Веса модели GigaAM-v4:** положите скачанные веса (`model.safetensors`, `vad.safetensors`, `vad_config.json`, `modeling_gigaam.py`, конфиги и токенизаторы) в каталог `./models/GigaAM-v4` или передайте путь через переменную окружения `GIGAAM_MODEL_DIR`.
-- **Потокобезопасность:** вся работа с CUDA-сессией ASR защищена `asr_lock` и вынесена в worker-поток через `asyncio.to_thread`, чтобы не блокировать приём новых кадров и управляющих сообщений (`barge_in`, `mic_stop`) из WebSocket.
+| Размер чанка на входе (`chunkMs`) | `160 ms` | Рекомендуемый шаг нарезки потока (поддерживаются `160 / 320 / 640 ms`). |
+| `future_context_ms` | `160` / `320` / `640 ms` | Lookahead потокового энкодера GigaAM-v4 (меньше — ниже задержка на чанк, больше — выше качество в потоке). |
+| Окно Conformer VAD (`_vad_ring`) | `0.8 s` | Скользящий буфер, по которому VAD оценивает вероятность речи. |
+| Гистерезис VAD (`vad_prob_threshold`) | `0.45` вход / `0.35` удержание | Предотвращает дробление слов на коротких паузах внутри фразы. |
+| RMS-фоллбек (`vad_rms_threshold`) | `0.012` | Порог энергии, если кадр слишком тихий (`< 0.0012`) или VAD-модель не загружена. |
+| Порог тишины (`silence_ms` / Smart EOT) | `900 ms` (`700` / `1300 ms`) | Сколько тишины ждать после речи перед `flush()`. |
+| 2-pass декодинг на `flush()` | `enable_two_pass=True` | Глобальный перепрогон буфера (до `20 s`, при речи `>= 0.25 s`). |
